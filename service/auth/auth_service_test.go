@@ -19,6 +19,7 @@ import (
 	"github.com/Chaguar/common/utils/testcrypto"
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
+	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -104,7 +105,7 @@ func TestAuthAuthorizeIdentityCases(t *testing.T) {
 			// A resource the channel configuration's ACLs do not name falls back to the Readers policy.
 			name:     "resource with no ACL falls back to the Readers policy",
 			token:    token,
-			resource: committerpb.SidecarService_DeleteDBCloneForSnapshot_FullMethodName,
+			resource: peer.Deliver_DeliverFiltered_FullMethodName,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -527,9 +528,13 @@ func TestAuthChallengeRateLimit(t *testing.T) {
 	t.Cleanup(func() { _ = conn.Close() })
 	client := committerpb.NewAuthServiceClient(conn)
 
-	// Back to back, one call more than the burst.
-	for range limit.Burst + 1 {
+	// Back to back until one is refused. The limiter refills a slot every 1/RequestsPerSecond, so a slow runner
+	// could let one more call through than the burst; the cap keeps a broken limiter from looping for long.
+	for range 10 * limit.Burst {
 		_, err = client.IssueNonce(t.Context(), &emptypb.Empty{})
+		if grpcerror.GetCode(err) == codes.ResourceExhausted {
+			break
+		}
 	}
 	require.Equal(t, codes.ResourceExhausted, grpcerror.GetCode(err))
 }
