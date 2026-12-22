@@ -26,11 +26,12 @@ import (
 
 const (
 	// validateReadsSQLTempl template for validating reads for each namespace.
-	validateReadsSQLTempl = "SELECT * FROM validate_reads_ns_${NAMESPACE_ID}($1::BYTEA[], $2::BIGINT[]);"
+	validateReadsSQLTempl = "SELECT * FROM " + statedb.ValidateReadsFuncTempl + "($1::BYTEA[], $2::BIGINT[]);"
 	// updateNsStatesSQLTempl template for the committing updates for each namespace.
-	updateNsStatesSQLTempl = "SELECT * FROM update_ns_${NAMESPACE_ID}($1::BYTEA[], $2::BYTEA[], $3::BIGINT[]);"
+	updateNsStatesSQLTempl = "SELECT * FROM " + statedb.UpdateStatesFuncTempl +
+		"($1::BYTEA[], $2::BYTEA[], $3::BIGINT[]);"
 	// insertNsStatesSQLTempl template for committing new keys for each namespace.
-	insertNsStatesSQLTempl = "SELECT * FROM insert_ns_${NAMESPACE_ID}($1::BYTEA[], $2::BYTEA[]);"
+	insertNsStatesSQLTempl = "SELECT * FROM " + statedb.InsertStatesFuncTempl + "($1::BYTEA[], $2::BYTEA[]);"
 	// queryVersionsSQLTempl template for the querying versions for given keys for each namespace.
 	queryVersionsSQLTempl = "SELECT key, version FROM ns_${NAMESPACE_ID} WHERE key = ANY($1);"
 	// queryValuesByKeysSQLTempl template for querying values for given keys for each namespace.
@@ -40,8 +41,6 @@ const (
 	insertTxStatusSQLStmt = "SELECT * FROM insert_tx_status($1::BYTEA[], $2::INTEGER[], $3::BYTEA[]);"
 	// queryPoliciesSQLStmt queries meta-namespace policies.
 	queryPoliciesSQLStmt = "SELECT key, value from ns_" + committerpb.MetaNamespaceID + ";"
-	// queryConfigSQLStmt queries the config-namespace policy.
-	queryConfigSQLStmt = "SELECT key, value from ns_" + committerpb.ConfigNamespaceID + ";"
 
 	setMetadataPrepSQLStmt      = "UPDATE metadata SET value = $2 WHERE key = $1;"
 	getMetadataPrepSQLStmt      = "SELECT value FROM metadata WHERE key = $1;"
@@ -122,7 +121,7 @@ func (d *database) validateNamespaceReads(
 	nsID string,
 	r *reads,
 ) (*reads /* read conflicts */, error) {
-	// For each namespace nsID, we use the validate_reads_ns_<nsID> function to validate
+	// For each namespace nsID, we use the val_ns_<nsID> function to validate
 	// the reads. This function returns the keys and versions of the conflicting reads.
 	// Note that we have a table per namespace.
 	// We have a validate function per namespace so that we can use the static SQL
@@ -560,16 +559,9 @@ func (d *database) readNamespacePolicies(ctx context.Context) (*applicationpb.Na
 }
 
 func (d *database) readConfigTX(ctx context.Context) (*applicationpb.ConfigTransaction, error) {
-	_, values, err := retryQueryAndReadTwoItems[[]byte, []byte](ctx, d, queryConfigSQLStmt)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read the config transaction from table [%s]: %w",
-			statedb.TableName(committerpb.ConfigNamespaceID), err)
-	}
-	configTX := &applicationpb.ConfigTransaction{}
-	for _, v := range values {
-		configTX.Envelope = v
-	}
-	return configTX, nil
+	return retry.ExecuteWithResult(ctx, d.retryProfile, func() (*applicationpb.ConfigTransaction, error) {
+		return statedb.ReadConfigTransaction(ctx, d.pool)
+	})
 }
 
 func retryQueryAndReadArrayResult[T any](

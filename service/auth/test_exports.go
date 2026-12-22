@@ -113,7 +113,7 @@ func NewAuthTestEnv(t *testing.T, params *TestEnvParams) *TestEnv {
 
 // NewAuthClientTestEnv connects to running AuthService instances and
 // signs as the first peer identity found under artifactsPath. The client balances across the instances,
-// so a nonce issued by one of them is redeemed at another. Its tokens are scoped to every protected RPC.
+// so a nonce issued by one of them can be consumed at another. Its tokens are scoped to every protected RPC.
 func NewAuthClientTestEnv(
 	t *testing.T, config *connection.MultiClientConfig, artifactsPath, channelID string,
 ) *TestEnv {
@@ -136,7 +136,7 @@ func NewAuthClientTestEnv(
 			ChannelID:   channelID,
 			TLSCertHash: certHash,
 			// maps.Keys yields an iterator in random order; sorting makes it a slice that is the same every run.
-			Scope: slices.Sorted(maps.Keys(protectedRPCs())),
+			Scope: slices.Sorted(maps.Keys(protectedRPCs)),
 		},
 		Config: config,
 	}
@@ -158,17 +158,7 @@ func (e *TestEnv) IssueToken(t *testing.T) string {
 // prepareTestDatabase provisions a test database with the system tables, which include the auth tables.
 func prepareTestDatabase(t *testing.T) *statedb.Config {
 	t.Helper()
-	cs := testdb.PrepareTestEnv(t)
-	dbConf := &statedb.Config{
-		Endpoints:      cs.Endpoints,
-		Username:       cs.User,
-		Password:       cs.Password,
-		Database:       cs.Database,
-		MaxConnections: 10,
-		MinConnections: 1,
-		TLS:            cs.TLS,
-		Retry:          testdb.DefaultRetry,
-	}
+	dbConf := testdb.PrepareTestEnv(t).StateDBConfig()
 	require.NoError(t, statedb.SetupSystemTablesAndNamespaces(t.Context(), dbConf))
 	return dbConf
 }

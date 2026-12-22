@@ -15,13 +15,13 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 1. Overview
 
-The Chaguar Committer is built around seven core services, each designed with specific responsibilities in the transaction processing pipeline. The services are categorized into stateful and stateless components, with careful consideration given to scalability and fault tolerance.
+The Chaguar Committer is built around eight core services, each designed with specific responsibilities in the transaction processing pipeline. The services are categorized into stateful and stateless components, with careful consideration given to scalability and fault tolerance.
 
-These seven services are: **Sidecar**, **Coordinator**, **Verifier**, **Validator-Committer (VC)**, **Query Service**, **Snapshot Hasher**, and **Database Cluster**.
+These eight services are: **Sidecar**, **Coordinator**, **Verifier**, **Validator-Committer (VC)**, **Query Service**, **Snapshot Hasher**, **Auth Service**, and **Database Cluster**.
 
-An optional eighth service, the **Auth Service**, provides access control: it authenticates clients from a signed envelope, issues certificate-bound tokens, and answers per-RPC authorization decisions for the API-exposing services (Query Service and Sidecar). It is enabled per service via an `auth:` configuration section; when omitted, those services serve without ACL checks. See [Auth Service](auth-service.md).
+The **Auth Service** is optional: it is enabled per service via an `auth:` configuration section; when omitted, the Query Service and Sidecar serve without ACL checks. See [Auth Service](auth-service.md).
 
-The architecture achieves high throughput through a sophisticated pipelined design that enables parallel processing of conflict-free transactions while maintaining deterministic outcomes and strong consistency guarantees. Each service plays a specific role: the Sidecar acts as the entry point for blocks from the Ordering Service, the Coordinator orchestrates the validation flow using dependency graph analysis, Verifier services perform parallel signature verification, Validator-Committer (VC) services execute final MVCC validation and commit operations against the database, the Query Service provides read-only access to the committed world state for clients and endorsers, and the Snapshot Hasher hashes state snapshots off the commit path.
+The architecture achieves high throughput through a sophisticated pipelined design that enables parallel processing of conflict-free transactions while maintaining deterministic outcomes and strong consistency guarantees. Each service plays a specific role: the Sidecar acts as the entry point for blocks from the Ordering Service, the Coordinator orchestrates the validation flow using dependency graph analysis, Verifier services perform parallel signature verification, Validator-Committer (VC) services execute final MVCC validation and commit operations against the database, the Query Service provides read-only access to the committed world state for clients and endorsers, the Snapshot Hasher hashes state snapshots off the commit path, and the Auth Service authenticates clients and issues the tokens the Query Service and Sidecar check on each RPC.
 
 ## 2. Architecture Diagram
 
@@ -65,18 +65,19 @@ The architecture achieves high throughput through a sophisticated pipelined desi
                          │                        │
                          │ State Queries          │
                          ▼                        │
-                ┌──────────────────┐              │        ┌──────────────────┐
-                │  Query Service   │ (2+ inst.)   │        │  Snapshot Hasher │ (1 instance)
-                │   (Stateless)    │              │        │   (Stateless)    │
-                └────────┬─────────┘              │        └────────┬─────────┘
-                         │                        │                 │
-                         │ Read Only              │                 │ Poll Record,
-                         ▼                        ▼                 ▼ Hash Clone
-                ┌─────────────────────────────────────────────────────────────┐
-                │                    Database Cluster                         │ (6-9 nodes)
+┌────────────┐  ┌──────────────────┐              │        ┌──────────────────┐
+│Auth Service│  │  Query Service   │ (2+ inst.)   │        │  Snapshot Hasher │ (1 instance)
+│(Stateless) │  │   (Stateless)    │              │        │   (Stateless)    │
+└─────┬──────┘  └────────┬─────────┘              │        └────────┬─────────┘
+      │                  │                        │                 │
+      │                  │ Read Only              │                 │ Poll Record,
+      │                  ▼                        ▼                 ▼ Hash Clone
+      │         ┌─────────────────────────────────────────────────────────────┐
+      └────────►│                    Database Cluster                         │ (6-9 nodes)
                 │                       (Stateful)                            │
                 │  - World State   - Tx Status   - Snapshot Records + Clones  │
                 │  - Policies      - Configuration                            │
+                │  - Auth Tokens + Nonces                                     │
                 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -90,6 +91,8 @@ The architecture achieves high throughput through a sophisticated pipelined desi
 The **Query Service** operates independently of the commit pipeline. Clients and endorsers query world state directly through the Query Service, which reads from the database.
 
 The **Snapshot Hasher** likewise sits outside the pipeline. It is driven by durable state alone: when a snapshot transaction commits, the VC leaves a snapshot record and a clone database behind, and the Snapshot Hasher discovers that record on a later poll and hashes the clone.
+
+The **Auth Service** is outside the pipeline too. A client authenticates with it once and receives a short-lived, certificate-bound token, which the Query Service and Sidecar check on each RPC. Its nonces and tokens live in the database.
 
 ## 3. Service Components
 
@@ -191,8 +194,9 @@ without ACL enforcement.
 
 **Key Characteristics:**
 
-- **State**: Stateless - tokens, nonces and the channel configuration live in the shared database.
-- **Scalability**: Horizontal and vertical scaling - instances share no key material; tokens resolve through the shared token store.
+- **State**: Stateless - nonces and tokens live in the database so that any instance can serve any request
+- **Cardinality**: Multiple instances (2+ for availability)
+- **Scalability**: Horizontal scaling
 
 **Reference**: See [auth-service.md](auth-service.md) for detailed documentation.
 
@@ -233,9 +237,7 @@ The system handles failures in any service and ensures correctness.
 
 **Query Service Failure.** The Query Service is stateless and holds no persistent state. On restart, it reconnects to the database and resumes serving queries immediately. Clients experience a brief interruption and can retry against another Query Service instance. See [Query Service Error Handling and Recovery](query-service.md#error-handling-and-recovery) for more details.
 
-**Auth Service Failure.** The Auth Service holds no state of its own, so a restart only reconnects to the
-database. While it is down, protected calls are rejected as `Unavailable` and no new token can be issued;
-already-established streams end at their next re-authorization. See [auth-service.md](auth-service.md) for more details.
+**Auth Service Failure.** Instances hold no state of their own: nonces and tokens live in the database, so a client retries against another instance, and a nonce issued by the failed instance is still consumable elsewhere. While no instance is reachable, protected calls are rejected as `Unavailable` and no new token can be issued; already-established streams end at their next re-authorization. See [auth-service.md](auth-service.md) for more details.
 
 **Snapshot Hasher Failure.** The Snapshot Hasher holds no state of its own; the snapshot record is the state. While it is down, committing continues unaffected and only snapshot hashing is delayed: every record accumulated in the meantime is discovered once it returns. A restart mid-hash leaves the record `IN_PROGRESS` and the partial digest is discarded, so the first poll after restart re-hashes the same immutable clone to the same digest. See [Snapshot Hasher Failure and Recovery](snapshot-hasher.md#7-failure-and-recovery) for more details.
 

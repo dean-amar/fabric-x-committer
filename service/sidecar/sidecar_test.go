@@ -19,6 +19,8 @@ import (
 	"github.com/Chaguar/common/api/committerpb"
 	"github.com/Chaguar/common/common/ledger/blkstorage"
 	"github.com/Chaguar/common/protoutil"
+	"github.com/Chaguar/common/tools/cryptogen"
+	"github.com/Chaguar/common/utils/retry"
 	"github.com/Chaguar/common/utils/testcrypto"
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
@@ -65,6 +67,7 @@ type sidecarTestConfig struct {
 	ServerTLS     connection.TLSConfig
 	ClientTLS     connection.TLSConfig
 	UseACL        bool
+	Retry         *retry.Profile
 }
 
 const (
@@ -121,6 +124,9 @@ func newSidecarTestEnvWithTLS(
 		WaitingTxsLimit:               1000,
 		ChannelBufferSize:             100,
 		Orderer:                       ordererEnv.OrdererConnConfig,
+	}
+	if conf.Retry != nil {
+		sidecarConf.Committer.Retry = conf.Retry
 	}
 	var authEnv *auth.TestEnv
 	if conf.UseACL {
@@ -196,7 +202,7 @@ func (env *sidecarTestEnv) startNotificationStream(
 // certificate the token is refused too, since it is bound to the certificate it was issued for.
 func TestSidecarWithACL(t *testing.T) {
 	t.Parallel()
-	credentials := test.NewCredentialsFactory(t)
+	credentials := test.NewCredentialsFactory(t, cryptogen.ECDSA)
 	serverTLS, _ := credentials.CreateServerCredentials(t, connection.MutualTLSMode, "127.0.0.1")
 	clientTLS, _ := credentials.CreateClientCredentials(t, connection.MutualTLSMode)
 	// Issued by the same CA, so the sidecar admits the connection itself.
@@ -642,6 +648,26 @@ func TestSidecarRecoveryAfterCoordinatorFailure(t *testing.T) {
 	env.requireBlockWithTXs(ctx, t, 11, txs)
 }
 
+func TestSidecarExhaustsRetryBudgetWhenCoordinatorIsUnavailable(t *testing.T) {
+	t.Parallel()
+	env := newSidecarTestEnvWithTLS(t, sidecarTestConfig{
+		Retry: &retry.Profile{
+			InitialInterval: 10 * time.Millisecond,
+			MaxInterval:     10 * time.Millisecond,
+			MaxElapsedTime:  new(100 * time.Millisecond),
+		},
+	})
+	env.coordinatorServer.ServersStop[0]()
+	require.True(t, test.CheckServerStopped(t, env.getCoordinatorLabel(t)))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := env.sidecar.Run(ctx)
+	require.ErrorIs(t, err, retry.ErrBackOff)
+	require.ErrorContains(t, err, "failed to check pending transaction processing from coordinator")
+	require.NoError(t, ctx.Err(), "connection budget must expire before the service context")
+}
+
 func TestSidecarStartWithoutCoordinator(t *testing.T) {
 	t.Parallel()
 	env := newSidecarTestEnvWithTLS(t, sidecarTestConfig{})
@@ -836,7 +862,7 @@ func TestConstructStatuses(t *testing.T) {
 		committerpb.NewTxStatus(committerpb.Status_COMMITTED, "tx1", 1, 1),
 		committerpb.NewTxStatus(committerpb.Status_ABORTED_SIGNATURE_INVALID, "tx2", 1, 3),
 		committerpb.NewTxStatus(committerpb.Status_MALFORMED_BLIND_WRITES_NOT_ALLOWED, "tx3", 2, 3),
-		committerpb.NewTxStatus(committerpb.Status_COMMITTED, "tx4", 1, 6),
+		committerpb.NewTxStatus(committerpb.Status_COMMITTED, "tx4", 1, 4),
 	}
 	expectedHeight := []*committerpb.TxRef{
 		committerpb.NewTxRef("tx1", 1, 1),
@@ -852,7 +878,7 @@ func TestConstructStatuses(t *testing.T) {
 		committerpb.Status_ABORTED_SIGNATURE_INVALID,
 		committerpb.Status_COMMITTED,
 		committerpb.Status_REJECTED_DUPLICATE_TX_ID,
-		committerpb.Status_COMMITTED,
+		committerpb.Status_REJECTED_DUPLICATE_TX_ID,
 	}
 	actualFinalStatuses := make([]committerpb.Status, 7)
 	for _, skippedIdx := range []int{0, 2, 4} {
@@ -860,6 +886,15 @@ func TestConstructStatuses(t *testing.T) {
 	}
 	require.NoError(t, fillStatuses(actualFinalStatuses, servicepb.NewTxResults(statuses), expectedHeight))
 	require.Equal(t, expectedFinalStatuses, actualFinalStatuses)
+}
+
+func TestConstructStatusesFailsWithoutRequiredStatus(t *testing.T) {
+	t.Parallel()
+	finalStatuses := make([]committerpb.Status, 1)
+	expectedHeight := []*committerpb.TxRef{committerpb.NewTxRef("missing-tx", 1, 0)}
+
+	require.ErrorContains(t, fillStatuses(finalStatuses, nil, expectedHeight), "missing-tx")
+	require.Equal(t, []committerpb.Status{committerpb.Status_STATUS_UNSPECIFIED}, finalStatuses)
 }
 
 func checkNextBlockNumberToCommit(

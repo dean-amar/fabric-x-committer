@@ -12,16 +12,52 @@ delegating to the `AuthService`. This decouples the one-time, expensive signatur
 the many cheap per-call authorization checks, and works behind client-side load balancing because the
 authoritative state lives in one place (the state database), not on a socket or an instance.
 
+## Request flow
+
+```
+                 ┌──────────────────┐
+                 │      Client      │
+                 └─┬───┴──────────┬─┘
+    IssueNonce,    │   ▲ token    │ RPC + token
+    Authenticate   │   │          ▼
+                   │   │ ┌─────────────────┐
+                   │   │ │ Query Service / │
+                   │   │ │     Sidecar     │
+                   │   │ └────────┬────────┘
+                   │   │          │ AuthorizeIdentity
+                   ▼   │          ▼
+             ┌─────────┴─────────────────┐
+             │   AuthService instances   │
+             │  (any instance, any step) │
+             └─────────────┬─────────────┘
+                           │ nonces and tokens
+                           ▼
+             ┌───────────────────────────┐
+             │   Shared state database   │
+             │ (PostgreSQL / YugabyteDB) │
+             └───────────────────────────┘
+```
+
+1. **Get a token (client).** The client asks for a nonce (`IssueNonce`), signs it into an envelope, and exchanges
+   the envelope for a token (`AuthenticateIdentity`); `acl.IssueToken` does both. Behind the load-balancing
+   connection the two calls may reach different `AuthService` instances, which is fine: the nonce lives in the
+   shared database, not in the instance that issued it.
+2. **Call with the token (client).** The client sends each Query Service or Sidecar RPC with its token.
+3. **Authorize the call (resource server).** The resource server asks any `AuthService` instance
+   (`AuthorizeIdentity`) whether the token's identity may reach that RPC, then serves or refuses it.
+4. **Shared state (developer).** Every instance reads and writes nonces and tokens in the same database, so any
+   instance can serve any step and instances can be added or restarted freely.
+
 ## Structure
 
 The service is composed of focused collaborators, each with one responsibility:
 
 - **`configProvider`** (`config_provider.go`) — *reads* the latest committed channel configuration from the
   `ns__config` namespace and exposes it as a `channelconfig.Bundle`, refreshing on an interval. The auth
-  service never owns or mutates configuration, it only reads what the sidecar and coordinator commit.
+  service never owns or mutates configuration; it only reads the configuration the committer commits.
 - **`database`** (`database.go`) — persists the token-to-identity bindings in the `auth_tokens` table,
   keyed by each token's SHA-256 (with the client's MSP identity, certificate binding, scope, and expiry),
-  and the unredeemed nonces in the `auth_nonces` table.
+  and the unconsumed nonces in the `auth_nonces` table.
 - **`Service`** (`auth_service.go`) — owns the above and exposes the gRPC handlers: `AuthenticateIdentity`
   verifies a signed envelope (scope, freshness, certificate binding, MSP identity and its expiry, signature)
   and issues a token, and `AuthorizeIdentity` answers authorization decisions, with `policy.go` resolving the
@@ -39,7 +75,7 @@ Only the persisted `TokenRecord` is internal, in `api/servicepb`.
   token-to-identity binding to the store. The token expires after `token-ttl` or when the identity's
   certificate does, whichever comes first, so a token never outlives the identity it stands for.
   `requested_scope` lists the resources the token may reach, and the token reaches nothing else; an empty
-  scope is refused before the nonce is spent. Each entry is the gRPC full-method name
+  scope is refused before the nonce is consumed. Each entry is the gRPC full-method name
   of a Query, Sidecar or Deliver RPC (e.g. `/committerpb.QueryService/GetRows`); entries are trimmed and
   de-duplicated. The scope never adds authority: the identity's policy still decides each resource it names.
 - `IssueNonce() -> nonce, expire_time` — issues the single-use challenge a client must sign into its
@@ -48,13 +84,13 @@ Only the persisted `TokenRecord` is internal, in `api/servicepb`.
   store, checks its expiry, certificate binding and resource scope, validates the bound identity,
   evaluates the resource's policy against the latest configuration, and returns the
   token's expiry. A resource server calls it for every unary RPC and, for a stream, whenever its cached
-  decision lapses.
+  decision lapses (see *Enforcement at the resource servers*).
 
 Every non-authorized outcome is a gRPC status error, which the enforcer returns with its exact code:
 `Unauthenticated` (invalid/expired/unknown token or certificate mismatch, or a failed authentication),
 `PermissionDenied` (scope or policy denial), `InvalidArgument` (no signed envelope, or a scope that is empty or names an unknown RPC), `ResourceExhausted`
-(the challenge rate limit), `Unavailable` (before the configuration is loaded, or AuthService
-unreachable), or `Internal` (a token or nonce operation fails).
+(the challenge rate limit), `Unavailable` (authentication or authorization before the configuration is
+loaded, or AuthService unreachable), or `Internal` (a token or nonce operation fails).
 
 ## Replay protection: the nonce challenge
 
@@ -64,13 +100,13 @@ to `AuthenticateIdentity`. Because the envelope's signature covers the whole mar
 `SignatureHeader` is part of that payload — the nonce cannot be substituted without invalidating the
 signature.
 
-The nonce is **consumed** when redeemed: `AuthenticateIdentity` deletes the row and requires that exactly one
+The nonce is **consumed** when its envelope is redeemed: `AuthenticateIdentity` deletes the row and requires that exactly one
 row was removed, so a second presentation of the same envelope fails. That single `DELETE` is what
 makes the guarantee atomic even when two redemptions race, and even across instances.
 
 Nonces are held in the shared state database (`auth_nonces`), not in one instance's memory, because a
 client behind a load balancer has no guarantee its `IssueNonce` and `AuthenticateIdentity` calls reach the same
-instance. Unredeemed nonces are swept on the same tick as expired tokens.
+instance. Expired nonces are swept on the same tick as expired tokens.
 
 This is what makes a captured envelope worthless rather than merely short-lived: the freshness window
 and the certificate binding remain as defence in depth, but replay is closed by the nonce itself.
@@ -101,19 +137,33 @@ certificate-bound, and it degrades to a plain bearer token that anyone who captu
 Deploy the `AuthService` and every ACL-protected resource server with `mode: mtls` end to end; the
 non-mTLS path exists only for local development and tests and must not be used in production.
 
-## Client and interceptors (`utils/acl`)
+## Enforcement at the resource servers
 
-- **Server side — `Enforcer`**: every gRPC server built by `utils/serve` carries an `ACLProvider` whose
-  interceptors pass calls through until a resource server registers its enforcer in `RegisterService`
-  (`serve.RegisterACLEnforcer`). Registration happens before the server serves,
-  so enforcement starts with the first RPC. The interceptors forward the caller's token (and TLS
-  certificate hash) to `AuthorizeIdentity`; a stream binds the *token* to its session and renews the decision from
-  it. Health checks (`grpc.health.v1.Health`) are exempt.
-- **Client side**: `IssueToken` fetches a nonce, signs it into an envelope (`BuildAuthEnvelope`) and
-  exchanges it for a token; `ContextWithToken` attaches that token to one RPC or stream. A long-running
-  client dials with `Credentials` (`grpc.WithPerRPCCredentials`) instead, which attaches a token to every
-  RPC and renews it at half its lifetime, so a reconnecting stream always presents a live token. The load
-  generator's sidecar delivery works this way.
+- **Per RPC.** Every gRPC server built by `utils/serve` carries an `ACLProvider` whose interceptors pass calls
+  through until a resource server registers its `acl.Enforcer` in `RegisterService` (`serve.RegisterACLEnforcer`).
+  Registration happens before the server serves, so enforcement starts with the first RPC. The interceptors send
+  the caller's token and the connection's TLS certificate hash to `AuthorizeIdentity`. The call proceeds only if
+  that succeeds; otherwise it fails with the exact status code `AuthorizeIdentity` returned. Health checks
+  (`grpc.health.v1.Health`) are exempt.
+- **Streams.** A stream is authorized when it opens and binds the token it presented. Every send and receive then
+  checks that token's expiry locally and, once `stream-re-authorize-interval` has passed, calls
+  `AuthorizeIdentity` on it again against the latest configuration, catching a policy change such as the
+  identity's organization being removed. The re-check holds the stream's lock, so no message crosses until the
+  new decision is known. An expired token or a failed re-check ends the stream on its next message.
+- **Fail-closed.** If a resource server cannot reach the `AuthService`, a unary call, a stream establishment and an
+  open stream's re-authorization all fail, and a failed re-authorization ends the stream. Each
+  `AuthorizeIdentity` call is bounded by `authorize-timeout`. Run multiple `AuthService` instances: all state is in
+  the shared database, so any instance can serve any request.
+- **Opt-in per service.** A resource server enforces only when its configuration has an `auth:` section (see
+  *Configuration*); without it, the service serves without ACL checks.
+
+## Client helpers (`utils/acl`)
+
+`IssueToken` fetches a nonce, signs it into an envelope (`BuildAuthEnvelope`) and exchanges it for a token;
+`TLSCertHash` gives the certificate hash a mutual-TLS client binds its token to. `ContextWithToken` attaches a
+token to one RPC or stream. A long-running client dials with `Credentials` (`grpc.WithPerRPCCredentials`)
+instead, which attaches a token to every RPC and renews it at half its lifetime, so a reconnecting stream always
+presents a live token. The load generator's sidecar delivery works this way.
 
 ## Configuration
 
@@ -134,10 +184,6 @@ the section names none (`policy.go`).
 
 ## Operational notes
 
-- **Fail-closed.** If a resource server cannot reach the `AuthService`, a unary call, a stream
-  establishment and an open stream's re-authorization all fail, and the failed re-authorization ends the
-  stream. Run multiple `AuthService` instances behind a load balancer; all state is in the shared
-  database, so any instance can serve any request.
 - **Replay resistance.** The single-use nonce is the primary guard (see *Replay protection* above).
   Behind it: an authentication envelope is scoped to this channel and must carry an empty payload, so an
   ordinary transaction - which shares the envelope's header type and channel but always carries a
@@ -145,22 +191,17 @@ the section names none (`policy.go`).
   because any channel reader can observe committed transactions. The freshness window bounds how long an
   unredeemed envelope stays presentable, and under mutual TLS the certificate binding makes a captured
   envelope useless without the signer's private key.
-- **Streaming re-authorization is token-based.** A stream binds the *token* it was established with. Every
-  send and receive checks the token's expiry locally and, once `stream-re-authorize-interval` has passed,
-  calls `AuthorizeIdentity` on it again against the latest configuration, catching a policy change such as
-  the identity's organization being removed. The re-check holds the stream's lock, so no message crosses
-  until the new decision is known. An expired token or a failed re-check ends the stream on its next message.
 - **Rate limiting the front door.** `IssueNonce` and `AuthenticateIdentity` are reachable without a token, and
   each costs the service real work - a database row for a nonce, a signature verification and MSP
   resolution for an authentication - so they share a token-bucket limit
   (`challenge-rate-limit`, default 200/s, burst 50) and return
-  `ResourceExhausted` above it. This is deliberately separate from the server-wide `rate-limit`:
-  `AuthorizeIdentity` is called once per protected RPC by the resource servers, so its rate tracks the whole
-  cluster's traffic and must not share a bucket with the two unauthenticated RPCs. The limit is global
+  `ResourceExhausted` above it. This is deliberately separate from the server-wide `rate-limit`, which is off by
+  default for the `AuthService`: the resource servers call `AuthorizeIdentity` once per protected RPC, so its rate
+  tracks the whole cluster's traffic, and a per-instance cap on it would refuse legitimate checks. The limit is global
   per instance, not per client, so it caps total load rather than isolating one caller; mTLS is what
   restricts who can reach the service at all.
-- **Cost per protected RPC.** Every unary call, stream establishment and stream re-authorization is one
-  `AuthorizeIdentity` round trip plus one primary-key read of the token store. There is no decision cache on
+- **Cost per protected RPC.** Every unary call, stream establishment and stream
+  re-authorization is one `AuthorizeIdentity` round trip plus one primary-key read of the token store. There is no decision cache on
   either side; add one only once load testing shows this round trip matters, and note that a cache
   would also delay revocation (below).
 - **`AuthorizeIdentity` is callable directly.** It is not restricted to resource servers, so a caller holding a
@@ -178,7 +219,7 @@ the section names none (`policy.go`).
   query and block delivery return whole blocks spanning every namespace, and a block cannot be filtered
   to a subset without breaking the verification clients perform on it. A scope enforceable on two
   resources and meaning "denied entirely" on the rest is a poor primitive, and the obvious
-  implementation fails open, since a request naming no namespaces means *every* namespace. See the RFC's
-  "Future work: namespace scoping".
-- **Bootstrap.** Until the first configuration block is committed and observed, the `AuthService`
-  returns `Unavailable`; protected APIs reject calls until enforcement becomes active.
+  implementation fails open, since a request naming no namespaces means *every* namespace.
+- **Bootstrap.** Until the first configuration block is committed and observed, `AuthenticateIdentity` and
+  `AuthorizeIdentity` return `Unavailable` (`IssueNonce` still answers), so protected APIs reject calls until
+  the configuration is loaded.
