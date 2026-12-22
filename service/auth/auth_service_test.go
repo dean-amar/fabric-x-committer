@@ -14,8 +14,10 @@ import (
 
 	"github.com/Chaguar/common/api/committerpb"
 	"github.com/Chaguar/common/common/channelconfig"
+	"github.com/Chaguar/common/common/policies"
 	"github.com/Chaguar/common/msp"
 	"github.com/Chaguar/common/protoutil"
+	"github.com/Chaguar/common/tools/cryptogen"
 	"github.com/Chaguar/common/utils/testcrypto"
 	"github.com/hyperledger/fabric-lib-go/bccsp/factory"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -55,9 +57,9 @@ func TestAuthSecureConnection(t *testing.T) {
 	)
 }
 
-// TestAuthAuthorizeIdentityCases verifies the auth service's AuthorizeIdentity method under various token and
+// TestAuthorizeIdentity verifies the auth service's AuthorizeIdentity method under various token and
 // resource conditions.
-func TestAuthAuthorizeIdentityCases(t *testing.T) {
+func TestAuthorizeIdentity(t *testing.T) {
 	t.Parallel()
 
 	artifactsPath := t.TempDir()
@@ -205,6 +207,20 @@ func TestAuthorizeIdentityRejectsExpiredToken(t *testing.T) {
 	}, 10*time.Second, 200*time.Millisecond)
 }
 
+// TestAuthTokenNeverOutlivesCertificate verifies a token expires with its identity's certificate when the TTL
+// would outlast it.
+func TestAuthTokenNeverOutlivesCertificate(t *testing.T) {
+	t.Parallel()
+	// cryptogen certificates last ten years, so this TTL makes the certificate's expiry the earlier one.
+	env := NewAuthTestEnv(t, &TestEnvParams{TokenTTL: 20 * 365 * 24 * time.Hour})
+	signer, ok := env.Signer.(msp.SigningIdentity)
+	require.True(t, ok)
+
+	resp, err := acl.IssueToken(t.Context(), env.IssueParams)
+	require.NoError(t, err)
+	require.WithinDuration(t, signer.ExpiresAt(), resp.GetExpireTime().AsTime(), 0)
+}
+
 // TestAuthorizeIdentityFollowsConfigUpdate verifies a token is re-resolved against each newly committed
 // configuration: once the client's organization rotates to a new CA, its existing token is denied.
 func TestAuthorizeIdentityFollowsConfigUpdate(t *testing.T) {
@@ -239,28 +255,24 @@ func TestAuthorizeIdentityFollowsConfigUpdate(t *testing.T) {
 	}, 10*time.Second, 100*time.Millisecond)
 }
 
-// TestAuthAuthenticateIdentityCases verifies the auth service's AuthenticateIdentity method under various envelope
+// TestAuthenticateIdentity verifies the auth service's AuthenticateIdentity method under various envelope
 // conditions.
-func TestAuthAuthenticateIdentityCases(t *testing.T) {
+func TestAuthenticateIdentity(t *testing.T) {
 	t.Parallel()
 
 	env := newAuthTestEnvWithMutualTLS(t, TestEnvParams{})
 
 	// Success case: a genuine envelope yields a token scoped to the requested methods.
-	nonce, err := env.Client.IssueNonce(t.Context(), &emptypb.Empty{})
-	require.NoError(t, err)
-	resp, err := env.Client.AuthenticateIdentity(t.Context(), &committerpb.AuthenticateIdentityRequest{
-		SignedEnvelope: buildEnvelope(t, &env.EnvelopeParams, nonce.GetNonce()),
-		RequestedScope: []string{committerpb.QueryService_GetRows_FullMethodName},
-	})
+	params := *env.IssueParams
+	params.Scope = []string{committerpb.QueryService_GetRows_FullMethodName}
+	resp, err := acl.IssueToken(t.Context(), &params)
 	require.NoError(t, err)
 	require.NotEmpty(t, resp.GetToken())
 	require.True(t, resp.GetExpireTime().AsTime().After(time.Now()))
 
 	// Failure cases.
-	// The nonce is single-use: once redeemed, the very same envelope is worthless to whoever captured it,
-	// even inside the freshness window.
-	nonce, err = env.Client.IssueNonce(t.Context(), &emptypb.Empty{})
+	// Consume this envelope's nonce once, so the "replayed envelope" case below can send it again.
+	nonce, err := env.Client.IssueNonce(t.Context(), &emptypb.Empty{})
 	require.NoError(t, err)
 	replayed := buildEnvelope(t, &env.EnvelopeParams, nonce.GetNonce())
 	_, err = env.Client.AuthenticateIdentity(
@@ -268,7 +280,7 @@ func TestAuthAuthenticateIdentityCases(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// withCertHash signs a fresh nonce with a certificate hash by desire.
+	// withCertHash signs a fresh nonce with the given certificate hash.
 	withCertHash := func(certHash []byte) *common.Envelope {
 		resp, err := env.Client.IssueNonce(t.Context(), &emptypb.Empty{})
 		require.NoError(t, err)
@@ -295,12 +307,12 @@ func TestAuthAuthenticateIdentityCases(t *testing.T) {
 			envelope: &common.Envelope{},
 			scope:    env.Scope,
 			wantCode: codes.Unauthenticated,
-			wantErr:  "envelope payload has no header",
+			wantErr:  errAuthenticationFailed.Error(),
 		},
 		{
-			// A client cannot invent its own challenge: only a nonce the server issued is redeemable.
+			// A client cannot invent its own challenge: only a nonce the server issued is consumable.
 			name:     "nonce the server never issued",
-			envelope: buildEnvelope(t, &env.EnvelopeParams, bytes.Repeat([]byte{0x01}, randomLength)),
+			envelope: buildEnvelope(t, &env.EnvelopeParams, bytes.Repeat([]byte{0x01}, randomByteCount)),
 			scope:    env.Scope,
 			wantCode: codes.Unauthenticated,
 			wantErr:  errNonceNotFound.Error(),
@@ -313,6 +325,8 @@ func TestAuthAuthenticateIdentityCases(t *testing.T) {
 			wantErr:  "envelope carries no nonce",
 		},
 		{
+			// The nonce is single-use: once consumed, the very same envelope is worthless to whoever captured
+			// it, even inside the freshness window.
 			name:     "replayed envelope",
 			envelope: replayed,
 			scope:    env.Scope,
@@ -324,12 +338,14 @@ func TestAuthAuthenticateIdentityCases(t *testing.T) {
 			envelope: withCertHash([]byte{0xFF}),
 			scope:    env.Scope,
 			wantCode: codes.Unauthenticated,
+			wantErr:  errAuthenticationFailed.Error(),
 		},
 		{
 			name:     "no certificate hash on a mutual TLS connection",
 			envelope: withCertHash(nil),
 			scope:    env.Scope,
 			wantCode: codes.Unauthenticated,
+			wantErr:  errAuthenticationFailed.Error(),
 		},
 		{
 			name:     "scope naming an unknown RPC",
@@ -362,15 +378,7 @@ func TestAuthAuthenticateIdentityCases(t *testing.T) {
 func TestVerifyEnvelope(t *testing.T) {
 	t.Parallel()
 	channelArtifactsPath := t.TempDir()
-	channelConfigBlock, err := testcrypto.CreateOrExtendConfigBlockWithCrypto(
-		channelArtifactsPath,
-		&testcrypto.ConfigBlock{ChannelID: defaultTestChannelID, PeerOrganizationCount: 1},
-	)
-	require.NoError(t, err)
-	channelConfigEnvelope, err := protoutil.ExtractEnvelope(channelConfigBlock, 0)
-	require.NoError(t, err)
-	channelBundle, err := channelconfig.NewBundleFromEnvelope(channelConfigEnvelope, factory.GetDefault())
-	require.NoError(t, err)
+	channelBundle := newTestBundle(t, channelArtifactsPath)
 	channelMembers, err := testcrypto.GetPeersIdentities(channelArtifactsPath)
 	require.NoError(t, err)
 
@@ -388,15 +396,23 @@ func TestVerifyEnvelope(t *testing.T) {
 	// verifyEnvelope reads only the parsed fields, so changing one after parsing is equivalent to signing an
 	// envelope that carries the changed value.
 	parseEnvelopeSignedBy := func(signer msp.SigningIdentity) *parsedEnvelope {
-		parsed, err := parseSignedEnvelope(buildEnvelope(t, &acl.EnvelopeParams{
+		parsed, parseErr := parseSignedEnvelope(buildEnvelope(t, &acl.EnvelopeParams{
 			Signer: signer, ChannelID: defaultTestChannelID,
 		}, nil))
-		require.NoError(t, err)
+		require.NoError(t, parseErr)
 		return parsed
 	}
 
-	// Each case is a genuine envelope with exactly one property broken.
 	signingTime := time.Now()
+
+	// Success case: a genuine envelope verifies, reporting when its identity's certificate expires.
+	expiresAt, err := authService.verifyEnvelope(
+		parseEnvelopeSignedBy(channelMembers[0]), channelBundle, nil, signingTime,
+	)
+	require.NoError(t, err)
+	require.WithinDuration(t, channelMembers[0].ExpiresAt(), expiresAt, 0)
+
+	// Failure cases. Each is a genuine envelope with exactly one property broken.
 	transactionTypeEnvelope := parseEnvelopeSignedBy(channelMembers[0])
 	transactionTypeEnvelope.chdr.Type = int32(common.HeaderType_ENDORSER_TRANSACTION)
 	otherChannelEnvelope := parseEnvelopeSignedBy(channelMembers[0])
@@ -419,7 +435,9 @@ func TestVerifyEnvelope(t *testing.T) {
 		name             string
 		envelope         *parsedEnvelope
 		verificationTime time.Time
-		wantErr          string
+		// connectionCertHash is the hash of the certificate the connection presents; nil when there is none.
+		connectionCertHash []byte
+		wantErr            string
 	}{
 		{
 			name:             "header type of a transaction",
@@ -463,16 +481,26 @@ func TestVerifyEnvelope(t *testing.T) {
 			verificationTime: signingTime,
 			wantErr:          "signature verification failed",
 		},
+		{
+			// An envelope signed without a certificate binding must not be redeemed over a mutual TLS connection,
+			// where the token would bind to a certificate the signer never named.
+			name:               "certificate hash mismatch",
+			envelope:           parseEnvelopeSignedBy(channelMembers[0]),
+			verificationTime:   signingTime,
+			connectionCertHash: []byte{0xFF},
+			wantErr:            errCertBindingMismatch.Error(),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, _, err := authService.verifyEnvelope(tc.envelope, channelBundle, nil, tc.verificationTime)
+			_, err := authService.verifyEnvelope(tc.envelope, channelBundle, tc.connectionCertHash, tc.verificationTime)
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }
 
-// TestValidateTimestamp verifies a timestamp that is missing or unrepresentable is refused as stale.
+// TestValidateTimestamp verifies a timestamp that is missing, unrepresentable, or ahead of the freshness window
+// is refused as stale.
 func TestValidateTimestamp(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -481,6 +509,7 @@ func TestValidateTimestamp(t *testing.T) {
 	}{
 		{name: "missing", ts: nil},
 		{name: "unrepresentable", ts: &timestamppb.Timestamp{Nanos: -1}},
+		{name: "ahead of the window", ts: timestamppb.New(time.Now().Add(2 * time.Minute))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -489,8 +518,47 @@ func TestValidateTimestamp(t *testing.T) {
 	}
 }
 
+// TestNormalizeScope verifies a requested scope is trimmed, de-duplicated and stripped of blank entries.
+func TestNormalizeScope(t *testing.T) {
+	t.Parallel()
+	getRows := committerpb.QueryService_GetRows_FullMethodName
+
+	for _, tc := range []struct {
+		name      string
+		requested []string
+	}{
+		{name: "padded entry is trimmed", requested: []string{"  " + getRows + " "}},
+		{name: "duplicate entry is dropped", requested: []string{getRows, getRows}},
+		{name: "blank entry is skipped", requested: []string{"", getRows}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scope, err := normalizeScope(tc.requested)
+			require.NoError(t, err)
+			require.Equal(t, []string{getRows}, scope)
+		})
+	}
+
+	// Blank entries alone leave nothing to scope the token to.
+	_, err := normalizeScope([]string{"", " "})
+	require.ErrorIs(t, err, errEmptyScope)
+}
+
+// TestResolvePolicyRef verifies a resource maps to the policy its ACL names, and to the Readers policy without one.
+func TestResolvePolicyRef(t *testing.T) {
+	t.Parallel()
+	bundle := newTestBundle(t, t.TempDir())
+
+	// The sample channel config's ACLs map peer/Propose to Writers, which the fallback would never pick.
+	require.Equal(t, "/Channel/Application/Writers", resolvePolicyRef(bundle, "peer/Propose"))
+	require.Equal(
+		t,
+		policies.ChannelApplicationReaders, resolvePolicyRef(bundle, peer.Deliver_DeliverFiltered_FullMethodName),
+	)
+}
+
 // TestAuthAcrossInstances verifies the instances share their state through the database: a nonce one instance
-// issues is redeemed at another, and the token that yields authorizes at the first.
+// issues is consumed at another, and the token that yields authorizes at the first.
 func TestAuthAcrossInstances(t *testing.T) {
 	t.Parallel()
 	env := NewAuthTestEnv(t, &TestEnvParams{Instances: 2})
@@ -537,12 +605,22 @@ func TestAuthChallengeRateLimit(t *testing.T) {
 		}
 	}
 	require.Equal(t, codes.ResourceExhausted, grpcerror.GetCode(err))
+
+	// AuthenticateIdentity is limited too, and the limit is checked before the request is read: an unlimited one
+	// would answer this empty request with InvalidArgument instead.
+	for range 10 * limit.Burst {
+		_, err = client.AuthenticateIdentity(t.Context(), &committerpb.AuthenticateIdentityRequest{})
+		if grpcerror.GetCode(err) == codes.ResourceExhausted {
+			break
+		}
+	}
+	require.Equal(t, codes.ResourceExhausted, grpcerror.GetCode(err))
 }
 
 // newAuthTestEnvWithMutualTLS starts an AuthService whose tokens are bound to the client's certificate.
 func newAuthTestEnvWithMutualTLS(t *testing.T, params TestEnvParams) *TestEnv {
 	t.Helper()
-	credentials := test.NewCredentialsFactory(t)
+	credentials := test.NewCredentialsFactory(t, cryptogen.ECDSA)
 	params.ServerTLS, _ = credentials.CreateServerCredentials(t, connection.MutualTLSMode, "127.0.0.1")
 	params.ClientTLS, _ = credentials.CreateClientCredentials(t, connection.MutualTLSMode)
 	return NewAuthTestEnv(t, &params)
@@ -554,4 +632,19 @@ func buildEnvelope(t *testing.T, params *acl.EnvelopeParams, nonce []byte) *comm
 	envelope, err := acl.BuildAuthEnvelope(params, nonce)
 	require.NoError(t, err)
 	return envelope
+}
+
+// newTestBundle builds the channel configuration bundle of a fresh one-organization test channel, with its crypto
+// under artifactsPath.
+func newTestBundle(t *testing.T, artifactsPath string) *channelconfig.Bundle {
+	t.Helper()
+	block, err := testcrypto.CreateOrExtendConfigBlockWithCrypto(
+		artifactsPath, &testcrypto.ConfigBlock{ChannelID: defaultTestChannelID, PeerOrganizationCount: 1},
+	)
+	require.NoError(t, err)
+	envelope, err := protoutil.ExtractEnvelope(block, 0)
+	require.NoError(t, err)
+	bundle, err := channelconfig.NewBundleFromEnvelope(envelope, factory.GetDefault())
+	require.NoError(t, err)
+	return bundle
 }

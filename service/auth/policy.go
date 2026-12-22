@@ -9,16 +9,10 @@ package auth
 import (
 	"github.com/Chaguar/common/api/msppb"
 	"github.com/Chaguar/common/common/channelconfig"
+	"github.com/Chaguar/common/common/policies"
 	"github.com/Chaguar/common/msp"
 	"github.com/cockroachdb/errors"
 )
-
-// policyReaders is the policy governing every resource the channel configuration's ACLs do not name.
-const policyReaders = "/Channel/Application/Readers"
-
-// errNoPolicyForResource is returned when the policy governing a resource is absent from the channel
-// configuration.
-var errNoPolicyForResource = errors.New("no policy defined for resource")
 
 // evaluateResourcePolicy re-resolves the record's identity against the latest bundle, which is what makes
 // a removed organization or rotated MSP take effect at the next config refresh, then evaluates the policy.
@@ -27,7 +21,7 @@ func evaluateResourcePolicy(
 ) error {
 	identity, err := bundle.MSPManager().DeserializeIdentity(clientIdentity)
 	if err != nil {
-		return errors.Wrap(err, "identity is no longer valid under the current configuration")
+		return errors.Wrap(err, "failed to deserialize identity under the current configuration")
 	}
 	if err = identity.Validate(); err != nil {
 		return errors.Wrap(err, "identity is not valid under the current configuration")
@@ -36,8 +30,7 @@ func evaluateResourcePolicy(
 	ref := resolvePolicyRef(bundle, resource)
 	policy, ok := bundle.PolicyManager().GetPolicy(ref)
 	if !ok {
-		return errors.Wrapf(errNoPolicyForResource, "policy %s for resource %s is absent from the channel config",
-			ref, resource)
+		return errors.Newf("policy %s for resource %s is absent from the channel config", ref, resource)
 	}
 	if err = policy.EvaluateIdentities([]msp.Identity{identity}); err != nil {
 		return errors.Wrap(err, "identity is not authorized by the resource policy")
@@ -53,5 +46,5 @@ func resolvePolicyRef(bundle *channelconfig.Bundle, resource string) string {
 			return ref
 		}
 	}
-	return policyReaders
+	return policies.ChannelApplicationReaders
 }

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/Chaguar/common/api/committerpb"
-	"github.com/Chaguar/common/api/msppb"
 	"github.com/Chaguar/common/common/channelconfig"
 	"github.com/Chaguar/common/common/util"
 	"github.com/Chaguar/common/protoutil"
@@ -52,12 +51,10 @@ type (
 
 		config  *Config
 		metrics *perfMetrics
-		// challenges throttles the two RPCs reachable without a token. Nil when the limit is disabled.
-		challenges  *rate.Limiter
-		ready       *channel.Ready
-		healthcheck *health.Server
-		// protectedRPCs are the gRPC full-method names a token's scope may name.
-		protectedRPCs map[string]bool
+		// challengeLimiter throttles the two RPCs reachable without a token. Nil when the limit is disabled.
+		challengeLimiter *rate.Limiter
+		ready            *channel.Ready
+		healthcheck      *health.Server
 
 		// db and configProvider are set by Run, which opens the database pool they read from.
 		db             *database
@@ -82,16 +79,39 @@ var (
 	// match the certificate presented on the connection.
 	errCertBindingMismatch = errors.New("TLS certificate binding mismatch")
 	// errEnvelopeScope is returned when an envelope is not scoped to authentication for this channel
-	// (wrong header type or channel id).
+	// (wrong header type or channel id, or a non-empty payload).
 	errEnvelopeScope = errors.New("envelope is not an authentication request for this channel")
 	// errNoEnvelope is returned when the request carries no signed envelope at all.
 	errNoEnvelope = errors.New("signed envelope is required")
 	// errUnknownScope is returned when a requested scope names an RPC the resource servers do not protect.
 	errUnknownScope = errors.New("requested scope names an unknown RPC")
 	// errEmptyScope is returned when a requested scope names no RPC: such a token could reach nothing, so it is
-	// refused before the nonce is spent.
+	// refused before the nonce is consumed.
 	errEmptyScope = errors.New("requested scope names no RPC")
+	// errAuthenticationFailed is returned when an envelope fails parsing or verification. The reason is only logged
+	// at debug, so a client cannot learn which check its envelope failed.
+	errAuthenticationFailed = errors.New("authentication failed")
+	// errRateLimited is returned when a challenge RPC arrives after its rate limit is spent. It is created once
+	// because refusals are the flood path, where a new error per call would capture a stack trace every time.
+	errRateLimited = errors.New("rate limit exceeded")
 )
+
+// protectedRPCs are the gRPC full-method names of the services the resource servers protect, read from their
+// generated descriptors: the only names a token's scope may list.
+var protectedRPCs = func() map[string]bool {
+	protected := make(map[string]bool)
+	for _, desc := range []*grpc.ServiceDesc{
+		&committerpb.QueryService_ServiceDesc, &committerpb.SidecarService_ServiceDesc, &peer.Deliver_ServiceDesc,
+	} {
+		for _, m := range desc.Methods {
+			protected[fmt.Sprintf("/%s/%s", desc.ServiceName, m.MethodName)] = true
+		}
+		for _, st := range desc.Streams {
+			protected[fmt.Sprintf("/%s/%s", desc.ServiceName, st.StreamName)] = true
+		}
+	}
+	return protected
+}()
 
 // NewAuthService creates a new AuthService from a configuration.
 func NewAuthService(config *Config) (*Service, error) {
@@ -100,12 +120,11 @@ func NewAuthService(config *Config) (*Service, error) {
 	}
 
 	return &Service{
-		config:        config,
-		metrics:       newAuthServiceMetrics(),
-		challenges:    serve.NewRateLimiter(&config.ChallengeRateLimit),
-		ready:         channel.NewReady(),
-		healthcheck:   serve.DefaultHealthCheckService(),
-		protectedRPCs: protectedRPCs(),
+		config:           config,
+		metrics:          newAuthServiceMetrics(),
+		challengeLimiter: serve.NewRateLimiter(&config.ChallengeRateLimit),
+		ready:            channel.NewReady(),
+		healthcheck:      serve.DefaultHealthCheckService(),
 	}, nil
 }
 
@@ -131,14 +150,8 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	g, gCtx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		return s.configProvider.run(
-			gCtx, s.config.ConfigRefreshInterval,
-		)
-	})
-	g.Go(func() error {
-		return s.sweepExpiredRecords(gCtx)
-	})
+	g.Go(func() error { return s.configProvider.run(gCtx, s.config.ConfigRefreshInterval) })
+	g.Go(func() error { return s.sweepExpiredRecords(gCtx) })
 
 	s.ready.SignalReady()
 	defer s.ready.Reset()
@@ -170,7 +183,10 @@ func (s *Service) IssueNonce(
 	expireTime := time.Now().Add(s.config.NonceTTL)
 	nonce, err := s.db.insertNonce(ctx, expireTime)
 	if err != nil {
-		logger.Errorf("Failed to persist nonce: %+v", err)
+		if ctx.Err() != nil {
+			return nil, grpcerror.WrapCancelled(ctx.Err())
+		}
+		logger.Errorf("Failed to issue a nonce: %+v", err)
 		return nil, grpcerror.WrapInternalError(errors.New("failed to issue a nonce"))
 	}
 	return &committerpb.IssueNonceResponse{
@@ -194,7 +210,7 @@ func (s *Service) AuthenticateIdentity(
 	if req.GetSignedEnvelope() == nil {
 		return nil, grpcerror.WrapInvalidArgument(errNoEnvelope)
 	}
-	scope, err := normalizeScope(req.GetRequestedScope(), s.protectedRPCs)
+	scope, err := normalizeScope(req.GetRequestedScope())
 	if err != nil {
 		return nil, grpcerror.WrapInvalidArgument(err)
 	}
@@ -202,24 +218,29 @@ func (s *Service) AuthenticateIdentity(
 	now := time.Now()
 	parsed, err := parseSignedEnvelope(req.GetSignedEnvelope())
 	if err != nil {
-		return nil, grpcerror.WrapUnauthenticated(fmt.Errorf("authentication failed: %w", err))
+		logger.Debugf("Envelope parsing failed: %v", err)
+		return nil, grpcerror.WrapUnauthenticated(errAuthenticationFailed)
 	}
 
-	// Redeem before verifying the signature: redeeming first stops a replayer from making
+	// Consume the nonce before verifying the signature: consuming it first stops a replayer from making
 	// the service repeat the expensive signature check.
-	if err = s.db.consumeNonce(ctx, parsed.nonce, now); err != nil {
-		if !errors.Is(err, errNonceNotFound) {
-			logger.Errorf("Failed to redeem nonce: %+v", err)
-			return nil, grpcerror.WrapInternalError(errors.New("failed to redeem the nonce"))
-		}
+	err = s.db.consumeNonce(ctx, parsed.nonce, now)
+	switch {
+	case errors.Is(err, errNonceNotFound):
 		return nil, grpcerror.WrapUnauthenticated(fmt.Errorf("authentication failed: %w", err))
+	case err != nil:
+		if ctx.Err() != nil {
+			return nil, grpcerror.WrapCancelled(ctx.Err())
+		}
+		logger.Errorf("Failed to consume the nonce: %+v", err)
+		return nil, grpcerror.WrapInternalError(errors.New("failed to consume the nonce"))
 	}
 
 	certHash := util.ExtractCertificateHashFromContext(ctx)
-	identity, identityExpiresAt, err := s.verifyEnvelope(parsed, bundle, certHash, now)
+	identityExpiresAt, err := s.verifyEnvelope(parsed, bundle, certHash, now)
 	if err != nil {
 		logger.Debugf("Envelope verification failed: %v", err)
-		return nil, grpcerror.WrapUnauthenticated(errors.New("authentication failed"))
+		return nil, grpcerror.WrapUnauthenticated(errAuthenticationFailed)
 	}
 
 	expireTime := now.Add(s.config.TokenTTL)
@@ -227,14 +248,17 @@ func (s *Service) AuthenticateIdentity(
 		expireTime = identityExpiresAt // A token never outlives the identity it stands for.
 	}
 	rec := &servicepb.TokenRecord{
-		Identity:       identity,
-		CertHashSha256: certHash,
-		Scope:          scope,
-		ExpireTime:     timestamppb.New(expireTime),
+		Identity:    parsed.signedData.Identity,
+		TlsCertHash: certHash,
+		Scope:       scope,
+		ExpireTime:  timestamppb.New(expireTime),
 	}
 	token, err := s.db.insertToken(ctx, rec)
 	if err != nil {
-		logger.Errorf("Failed to persist token record: %+v", err)
+		if ctx.Err() != nil {
+			return nil, grpcerror.WrapCancelled(ctx.Err())
+		}
+		logger.Errorf("Failed to issue a token: %+v", err)
 		return nil, grpcerror.WrapInternalError(errors.New("failed to issue a token"))
 	}
 
@@ -245,8 +269,8 @@ func (s *Service) AuthenticateIdentity(
 }
 
 // AuthorizeIdentity resolves a token, checks its expiry, binding and scope, and evaluates the resource policy
-// against its identity. A resource server calls it per RPC and, for a stream, whenever its cached decision
-// lapses, so expiry and configuration changes both take effect.
+// against its identity. A resource server calls it per RPC and, for a stream, whenever its cached decision lapses,
+// so expiry and configuration changes both take effect.
 func (s *Service) AuthorizeIdentity(
 	ctx context.Context, req *committerpb.AuthorizeIdentityRequest,
 ) (*committerpb.AuthorizeIdentityResponse, error) {
@@ -260,7 +284,10 @@ func (s *Service) AuthorizeIdentity(
 	case errors.Is(err, errTokenNotFound):
 		return nil, grpcerror.WrapUnauthenticated(fmt.Errorf("authorization failed: %w", err))
 	case err != nil:
-		logger.Errorf("Failed to read token record: %+v", err)
+		if ctx.Err() != nil {
+			return nil, grpcerror.WrapCancelled(ctx.Err())
+		}
+		logger.Errorf("Failed to read the token record: %+v", err)
 		return nil, grpcerror.WrapInternalError(errors.New("failed to read the token record"))
 	}
 	if !time.Now().Before(tokenRecord.GetExpireTime().AsTime()) {
@@ -269,11 +296,10 @@ func (s *Service) AuthorizeIdentity(
 
 	// The certificate presented at the resource server must match the one the token was bound to, so
 	// a leaked token cannot be replayed from a different connection.
-	if !bytes.Equal(tokenRecord.GetCertHashSha256(), req.GetTlsCertHash()) {
+	if !bytes.Equal(tokenRecord.GetTlsCertHash(), req.GetTlsCertHash()) {
 		return nil, grpcerror.WrapUnauthenticated(errors.New("token is not bound to this certificate"))
 	}
 
-	// A token reaches only the methods its scope names.
 	if !slices.Contains(tokenRecord.GetScope(), req.GetResource()) {
 		return nil, grpcerror.WrapPermissionDenied(
 			errors.Newf("resource %s is outside the token scope", req.GetResource()),
@@ -282,7 +308,7 @@ func (s *Service) AuthorizeIdentity(
 
 	if err = evaluateResourcePolicy(bundle, req.GetResource(), tokenRecord.GetIdentity()); err != nil {
 		logger.Debugf("Authorization denied for [%s]: %v", req.GetResource(), err)
-		return nil, grpcerror.WrapPermissionDenied(err)
+		return nil, grpcerror.WrapPermissionDenied(errors.New("identity is not authorized for this resource"))
 	}
 
 	return &committerpb.AuthorizeIdentityResponse{
@@ -304,66 +330,66 @@ func (s *Service) sweepExpiredRecords(ctx context.Context) error {
 			if err != nil {
 				logger.Errorf("Sweeping expired records failed: %+v", err)
 			} else if deletedTokens+deletedNonces > 0 {
-				logger.Infof("Swept %d expired tokens and %d expired nonces", deletedTokens, deletedNonces)
+				logger.Debugf("Swept %d expired tokens and %d expired nonces", deletedTokens, deletedNonces)
 			}
 		}
 	}
 }
 
 func (s *Service) allowChallenge() error {
-	if s.challenges == nil || s.challenges.Allow() {
+	if s.challengeLimiter == nil || s.challengeLimiter.Allow() {
 		return nil
 	}
-	return errors.New("rate limit exceeded")
+	return errRateLimited
 }
 
 // verifyEnvelope checks scoping, freshness, certificate binding, MSP resolution, expiry and the signature, then
-// returns the identity and when it expires (zero if it never does). Redeeming the nonce stays in
-// AuthenticateIdentity: it is the one stateful step.
+// returns when the identity expires (zero if it never does). Consuming the nonce stays in AuthenticateIdentity:
+// it is the one stateful step.
 func (s *Service) verifyEnvelope(
 	parsed *parsedEnvelope, bundle *channelconfig.Bundle, certHash []byte, now time.Time,
-) (*msppb.Identity, time.Time, error) {
+) (time.Time, error) {
 	chdr := parsed.chdr
 	if chdr.GetType() != authEnvelopeType {
-		return nil, time.Time{}, errors.Wrapf(errEnvelopeScope, "unexpected header type %d", chdr.GetType())
+		return time.Time{}, errors.Wrapf(errEnvelopeScope, "unexpected header type %d", chdr.GetType())
 	}
 	if expected := bundle.ConfigtxValidator().ChannelID(); chdr.GetChannelId() != expected {
-		return nil, time.Time{}, errors.Wrapf(errEnvelopeScope,
+		return time.Time{}, errors.Wrapf(errEnvelopeScope,
 			"channel %q does not match %q", chdr.GetChannelId(), expected)
 	}
 	if len(parsed.payloadData) != 0 {
-		return nil, time.Time{}, errors.Wrapf(errEnvelopeScope,
+		return time.Time{}, errors.Wrapf(errEnvelopeScope,
 			"authentication envelope must carry an empty payload, got %d bytes", len(parsed.payloadData))
 	}
 
 	if err := validateTimestamp(chdr.GetTimestamp(), s.config.EnvelopeFreshnessWindow, now); err != nil {
-		return nil, time.Time{}, err
+		return time.Time{}, err
 	}
 
 	// The token binds to the certificate on the connection, and the envelope must claim exactly that one:
 	// a hash without a certificate, or a certificate without its hash, is refused rather than left unbound.
 	if !bytes.Equal(chdr.GetTlsCertHash(), certHash) {
-		return nil, time.Time{}, errCertBindingMismatch
+		return time.Time{}, errCertBindingMismatch
 	}
 
 	signedData := parsed.signedData
 	identity, err := bundle.MSPManager().DeserializeIdentity(signedData.Identity)
 	if err != nil {
-		return nil, time.Time{}, errors.Wrap(err, "failed to deserialize identity")
+		return time.Time{}, errors.Wrap(err, "failed to deserialize identity")
 	}
 	if err = identity.Validate(); err != nil {
-		return nil, time.Time{}, errors.Wrap(err, "identity is not valid")
+		return time.Time{}, errors.Wrap(err, "identity is not valid")
 	}
 	// Validate ignores certificate expiry, so it is checked here.
 	expiresAt := identity.ExpiresAt()
 	if !expiresAt.IsZero() && !now.Before(expiresAt) {
-		return nil, time.Time{}, errors.Newf("identity expired at %s", expiresAt)
+		return time.Time{}, errors.Newf("identity expired at %s", expiresAt)
 	}
 	if err = identity.Verify(signedData.Data, signedData.Signature); err != nil {
-		return nil, time.Time{}, errors.Wrap(err, "signature verification failed")
+		return time.Time{}, errors.Wrap(err, "signature verification failed")
 	}
 
-	return signedData.Identity, expiresAt, nil
+	return expiresAt, nil
 }
 
 // parseSignedEnvelope unpacks the envelope into the pieces verifyEnvelope inspects. The nonce comes from
@@ -384,16 +410,15 @@ func parseSignedEnvelope(env *common.Envelope) (*parsedEnvelope, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to unmarshal signature header")
 	}
-	// if protoutil.EnvelopeAsSignedData didn't fail, the signedData is a slice of length 1.
-	signedData, err := protoutil.EnvelopeAsSignedData(env)
+	creator, err := protoutil.UnmarshalIdentity(shdr.GetCreator())
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to extract signed data from envelope")
+		return nil, errors.Wrap(err, "failed to unmarshal the creator identity")
 	}
 	return &parsedEnvelope{
 		chdr:        chdr,
 		payloadData: payload.Data,
 		nonce:       shdr.GetNonce(),
-		signedData:  signedData[0],
+		signedData:  &protoutil.SignedData{Data: env.Payload, Identity: creator, Signature: env.Signature},
 	}, nil
 }
 
@@ -413,14 +438,14 @@ func validateTimestamp(ts *timestamppb.Timestamp, window time.Duration, now time
 
 // normalizeScope trims and de-duplicates a requested scope of gRPC full-method names, refusing an empty scope
 // and any entry that is not a protected RPC.
-func normalizeScope(requested []string, protected map[string]bool) ([]string, error) {
+func normalizeScope(requested []string) ([]string, error) {
 	var normalized []string
 	for _, entry := range requested {
 		entry = strings.TrimSpace(entry)
 		if entry == "" || slices.Contains(normalized, entry) {
 			continue
 		}
-		if !protected[entry] {
+		if !protectedRPCs[entry] {
 			return nil, errors.Wrapf(errUnknownScope, "%q", entry)
 		}
 		normalized = append(normalized, entry)
@@ -429,21 +454,4 @@ func normalizeScope(requested []string, protected map[string]bool) ([]string, er
 		return nil, errEmptyScope
 	}
 	return normalized, nil
-}
-
-// protectedRPCs returns the gRPC full-method names of the services the resource servers protect, read from
-// their generated descriptors: the only names a token's scope may list.
-func protectedRPCs() map[string]bool {
-	protected := make(map[string]bool)
-	for _, desc := range []*grpc.ServiceDesc{
-		&committerpb.QueryService_ServiceDesc, &committerpb.SidecarService_ServiceDesc, &peer.Deliver_ServiceDesc,
-	} {
-		for _, m := range desc.Methods {
-			protected[fmt.Sprintf("/%s/%s", desc.ServiceName, m.MethodName)] = true
-		}
-		for _, st := range desc.Streams {
-			protected[fmt.Sprintf("/%s/%s", desc.ServiceName, st.StreamName)] = true
-		}
-	}
-	return protected
 }
